@@ -6,4 +6,7 @@ instaloader>=4.15.1
 PyQt6>=6.4.0
 pyqtdarktheme>=2.1.0
 
+# Build dependencies
+pyinstaller
+
 # Note: qdarktheme is an alias for pyqtdarktheme
