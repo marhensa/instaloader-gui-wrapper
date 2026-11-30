@@ -40,6 +40,7 @@ import logging
 import os
 import atexit
 import sys
+import tempfile
 from PyQt6.QtCore import pyqtSignal
 
 class GUILogHandler(logging.Handler):
@@ -111,6 +112,58 @@ class SafeConsoleHandler(logging.StreamHandler):
 # Singleton logger instance for application-wide use
 _logger_instance = None
 
+LOG_FILENAME = "instagram_downloader.log"
+
+
+def _candidate_log_dirs():
+    """Directories where the log may live, most desirable first."""
+    if getattr(sys, 'frozen', False):
+        # Frozen build: an AppImage's own directory, or the executable's directory
+        if 'APPIMAGE' in os.environ:
+            app_dir = os.path.dirname(os.environ['APPIMAGE'])
+        else:
+            app_dir = os.path.dirname(sys.executable)
+    else:
+        # Running from source: the project root (src/core/logger.py -> project).
+        # APPIMAGE may be inherited from a parent AppImage and must be ignored.
+        app_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+    yield app_dir
+    if os.name == 'nt':
+        local_appdata = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+        yield os.path.join(local_appdata, 'Instaloader GUI Wrapper', 'logs')
+    elif sys.platform == 'darwin':
+        yield os.path.join(os.path.expanduser('~'), 'Library', 'Logs', 'instaloader-gui-wrapper')
+    else:
+        state_home = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+        yield os.path.join(state_home, 'instaloader-gui-wrapper')
+    yield tempfile.gettempdir()
+
+
+def _resolve_log_file_path():
+    """Pick the first writable location for the log file.
+
+    AppImages run from a read-only squashfs mount, and a PyInstaller onefile
+    executable unpacks into a temporary directory that is deleted on exit. In
+    both cases a path derived from __file__ would lose the log, so the log
+    goes next to the AppImage/executable, with state/temp dirs as fallback.
+
+    Returns:
+        str: Path of a writable log file, or None if nothing is writable.
+    """
+    for directory in _candidate_log_dirs():
+        path = os.path.join(directory, LOG_FILENAME)
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(path, 'a', encoding='utf-8'):
+                pass
+            return path
+        except OSError:
+            continue
+    return None
+
+
+
 def setup_logger():
     """
     Configure and initialize the application logger with console and file handlers.
@@ -136,16 +189,19 @@ def setup_logger():
         for handler in logger.handlers:
             logger.removeHandler(handler)
     
-    # Configure log file path in same directory as the application
-    log_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 
-                                  "..", "..", 
-                                  "instagram_downloader.log")
+    # Configure log file path next to the AppImage/executable (writable), not
+    # inside the read-only or temporary directory the app itself runs from.
+    log_file_path = _resolve_log_file_path()
     
-    # Create and add file handler with immediate flushing
-    file_handler = FileHandlerWithFlush(log_file_path, mode='a', delay=False, encoding='utf-8')
-    file_handler.setFormatter(
-        logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-    )
+    if log_file_path:
+        # Create and add file handler with immediate flushing
+        file_handler = FileHandlerWithFlush(log_file_path, mode='a', delay=False, encoding='utf-8')
+        file_handler.setFormatter(
+            logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+        )
+        logger.addHandler(file_handler)
+    else:
+        log_file_path = "(no writable location, file logging disabled)"
     
     # Create and add console handler with Unicode safety
     console_handler = SafeConsoleHandler(sys.stdout)
@@ -153,7 +209,6 @@ def setup_logger():
         logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
     )
     
-    logger.addHandler(file_handler)
     logger.addHandler(console_handler)
     
     # Register cleanup function to ensure logs are flushed on exit
@@ -168,6 +223,7 @@ def setup_logger():
     
     # Verify logging is working
     logger.info("Logger initialized")
+    logger.info(f"Log file: {log_file_path}")
     
     # Store singleton instance
     _logger_instance = logger

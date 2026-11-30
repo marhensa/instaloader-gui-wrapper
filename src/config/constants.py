@@ -58,14 +58,16 @@ APP_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 
 # Determine execution directory (where the binary/script resides)
 # This handles AppImage, PyInstaller, and source execution differently
-if 'APPIMAGE' in os.environ:
-    # Running as AppImage - use the directory containing the AppImage file
-    EXEC_DIR = os.path.dirname(os.environ['APPIMAGE'])
-elif getattr(sys, 'frozen', False):
-    # Running as PyInstaller executable - use directory containing executable
-    EXEC_DIR = os.path.dirname(sys.executable)
+if getattr(sys, 'frozen', False):
+    if 'APPIMAGE' in os.environ:
+        # Running as AppImage - use the directory containing the AppImage file
+        EXEC_DIR = os.path.dirname(os.environ['APPIMAGE'])
+    else:
+        # Running as PyInstaller executable - use directory containing executable
+        EXEC_DIR = os.path.dirname(sys.executable)
 else:
-    # Running from source - use project root
+    # Running from source - use project root (ignore APPIMAGE inherited from a
+    # parent AppImage, e.g. when launched from another AppImage's shell)
     EXEC_DIR = APP_ROOT
 
 # Configuration file paths - store settings near executable/AppImage
