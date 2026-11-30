@@ -17,7 +17,7 @@ Having these constants in a centralized location makes it easier to modify appli
 behavior without having to search through multiple files.
 
 Author: @marhensa
-Version: 1.4
+Version: 1.4.1
 License: MIT License
 
 Copyright (c) 2026 marhensa
@@ -44,7 +44,7 @@ def get_resource_path(relative_path):
 
 # Application metadata and directory structure
 APP_NAME = "Instaloader GUI Wrapper"
-APP_VERSION = "1.4"
+APP_VERSION = "1.4.1"
 
 # Get instaloader version dynamically
 try:

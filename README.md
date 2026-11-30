@@ -126,14 +126,23 @@ downloads/
 ## Building from Source
 
 ### Windows
-```bash
+
+```bat
 build.bat
-# Output: dist/Instaloader-GUI-Wrapper.exe
+# Output: dist/Instaloader-GUI-Wrapper_v.<version>.exe
 ```
+
+| Command | Result |
+|---------|--------|
+| `build.bat` | Builds the executable |
+| `build.bat --no-pause` | Builds without waiting for a key press (CI/scripts) |
+| `build.bat --help` | Shows usage |
+
+The script reads the version from `APP_VERSION` in `src/config/constants.py`, uses `uv pip` when `uv` is available, and falls back to `python -m pip`. Windows and Linux artifacts share the same `_v.<version>` naming.
 
 ### Linux
 
-**Requirements**: `python3`, `pip`, `binutils`, `fuse-libs`, `file`
+**Requirements**: `python3`, `pip` (or `uv`), `binutils`, `file`, and `fuse-libs` to run appimagetool
 
 ```bash
 # Install dependencies (Ubuntu/Debian)
@@ -142,19 +151,32 @@ sudo apt update && sudo apt install -y python3 python3-pip binutils libfuse2 fil
 # Install dependencies (Fedora/RHEL)
 sudo dnf install -y python3 binutils fuse-libs file
 
-# Build
+# Build (executable + AppImage)
 chmod +x build.sh
 ./build.sh
 ```
 
-This will produce:
+Build options:
+
+| Command | Result |
+|---------|--------|
+| `./build.sh` | Builds the executable, then asks whether to create the AppImage |
+| `./build.sh --appimage` | Builds executable + AppImage without prompting |
+| `./build.sh --no-appimage` | Builds the executable only |
+| `./build.sh --help` | Shows usage |
+
+Output:
+
 - `dist/Instaloader-GUI-Wrapper` (Executable)
-- `Instaloader-GUI-Wrapper-x86_64.AppImage` (Portable AppImage)
+- `Instaloader-GUI-Wrapper_v.<version>.AppImage` (Portable AppImage; the version comes from `APP_VERSION` in `src/config/constants.py`)
+
+The script uses `uv pip` when `uv` is available and falls back to `python -m pip`. `appimagetool-x86_64.AppImage` is cached in the project root and reused on later builds; if FUSE is unavailable it retries automatically with `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 ### Manual Build
 ```bash
-pip install pyinstaller
-pyinstaller --onefile --windowed --name "Instaloader-GUI-Wrapper" run.py
+pip install -r requirements.txt pyinstaller
+pyinstaller --onefile --windowed --name "Instaloader-GUI-Wrapper" \
+    --add-data "icon.ico:." --add-data "assets:assets" run.py
 ```
 
 ## Project Structure

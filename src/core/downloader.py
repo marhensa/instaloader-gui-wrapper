@@ -28,7 +28,7 @@ Classes:
     ProfileCheckThread: Thread for verifying Instagram profile existence
 
 Author: @marhensa
-Version: 1.4
+Version: 1.4.1
 License: MIT License
 
 Copyright (c) 2026 marhensa
@@ -299,7 +299,10 @@ class DownloaderThread(QThread):
                         return False, f"Two-factor authentication failed: {e}"
                 except instaloader.exceptions.BadCredentialsException as e:
                     self.logger.error(f"Bad credentials: {e}")
-                    return False, f"Bad credentials: {e}"
+                    return False, "Incorrect password. Double-check it and try again."
+                except instaloader.exceptions.LoginException as e:
+                    self.logger.error(f"Login error: {e}")
+                    return False, self._describe_login_error(e)
                 except Exception as e:
                     self.logger.error(f"Login error: {e}")
                     return False, f"Login error: {e}"
@@ -307,6 +310,106 @@ class DownloaderThread(QThread):
             self.logger.error(f"Authentication failed: {str(e)}")
             self.logger.error(traceback.format_exc())
             return False, f"Authentication failed: {e}"
+
+    @staticmethod
+    def _describe_login_error(error):
+        """Turn instaloader login errors into messages that say what to do next.
+
+        Instagram reports some refusals with an empty message, which is not a
+        wrong password but a security check on their side. Those cases get
+        explicit guidance instead of the raw library text.
+        """
+        message = str(error)
+        lowered = message.lower()
+
+        # Instagram answered {"status": "fail", "message": ""} - a refusal with no reason.
+        if 'status, message ""' in message:
+            return (
+                "Instagram refused this login attempt without giving a reason. This is "
+                "usually a security check, not a wrong password. Open instagram.com in a "
+                "web browser, log in there, approve any \"This was me\" or checkpoint "
+                "prompt (including the 2FA code), then come back and retry. If it keeps "
+                "happening, wait a while before trying again."
+            )
+        # instaloader already spells out the checkpoint URL - keep that text.
+        if 'checkpoint' in lowered:
+            return message
+        if 'feedback_required' in lowered or 'please wait a few minutes' in lowered:
+            return (
+                "Instagram is temporarily rate-limiting login attempts. Wait a few "
+                "minutes (longer if this repeats), then try again."
+            )
+        if 'json decode fail' in lowered or 'redirect' in lowered:
+            return (
+                "Instagram did not return a login response, which can mean the request "
+                "was blocked. Open instagram.com in a browser to check for a checkpoint "
+                "prompt, then retry."
+            )
+        if 'two-factor' in lowered:
+            return (
+                "Instagram wants your two-factor code. Retry so the code prompt can "
+                "appear."
+            )
+        return message if message.startswith("Login") else f"Login error: {message}"
+
+    # Instagram occasionally answers with a stub page (no session tokens) or a
+    # temporary "try again" payload. These clears up on their own, so retrying is
+    # appropriate instead of failing the whole download.
+    _TRANSIENT_ERROR_MARKERS = (
+        "did not contain the token",
+        "feedback_required",
+        "please wait a few minutes",
+        "json decode fail",
+        "expecting value",
+        "redirect",
+    )
+
+    @classmethod
+    def _is_transient_error(cls, error):
+        """Whether an instaloader error looks like a temporary Instagram response."""
+        text = str(error).lower()
+        return any(marker in text for marker in cls._TRANSIENT_ERROR_MARKERS)
+
+    @staticmethod
+    def _clear_web_api_tokens(L):
+        """Drop instaloader's cached start-page tokens so a retry fetches fresh ones."""
+        cache = getattr(getattr(L, "context", None), "_web_api_tokens_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+
+    def _retry_transient(self, L, description, operation, attempts=3):
+        """Run an instaloader operation, retrying temporary Instagram responses."""
+        delay = 5
+        for attempt in range(1, attempts + 1):
+            try:
+                return operation()
+            except Exception as error:
+                if attempt >= attempts or not self._is_transient_error(error):
+                    raise
+                self.logger.warning(
+                    f"{description} hit a temporary Instagram error "
+                    f"(attempt {attempt}/{attempts}): {error}"
+                )
+                self.log_signal.emit(
+                    f"Instagram returned a temporary error while {description}. "
+                    f"Retrying in {delay}s ({attempt}/{attempts})...",
+                    "WARNING",
+                )
+                self._clear_web_api_tokens(L)
+                deadline = time.time() + delay
+                while time.time() < deadline:
+                    if not self.is_running:
+                        raise
+                    time.sleep(0.5)
+                delay *= 2
+
+    def _load_profile(self, L, username):
+        """Fetch a profile, retrying transient Instagram token/anti-bot pages."""
+        return self._retry_transient(
+            L,
+            f"loading profile '{username}'",
+            lambda: instaloader.Profile.from_username(L.context, username),
+        )
 
     def _save_session(self, L, username):
         """Save session file after successful login"""
@@ -381,8 +484,12 @@ class DownloaderThread(QThread):
             # Capture the list of files before download
             before_files = set(os.listdir(profile_pic_dir))
             
-            # Download the profile picture
-            L.download_profile(profile, profile_pic_only=True)
+            # Download the profile picture (with retry for transient Instagram pages)
+            self._retry_transient(
+                L,
+                "downloading the profile picture",
+                lambda: L.download_profile(profile, profile_pic_only=True),
+            )
             
             # Capture the list of files after download
             after_files = set(os.listdir(profile_pic_dir))
@@ -1324,7 +1431,7 @@ class DownloaderThread(QThread):
             
             # Get the profile first
             try:
-                profile = instaloader.Profile.from_username(L.context, username)
+                profile = self._load_profile(L, username)
             except instaloader.exceptions.ProfileNotExistsException:
                 return False, f"Profile '{username}' doesn't exist or is private"
             
@@ -1422,7 +1529,7 @@ class DownloaderThread(QThread):
             os.makedirs(highlights_dir, exist_ok=True)
 
             # Get profile and download highlight
-            profile = instaloader.Profile.from_username(L.context, profile_name)
+            profile = self._load_profile(L, profile_name)
             highlights = L.get_highlights(profile)
             
             for highlight in highlights:
@@ -1520,7 +1627,7 @@ class DownloaderThread(QThread):
             self.log_signal.emit("Fetching saved posts...", "INFO")
             
             # Get the logged-in user's profile and fetch saved posts
-            profile = instaloader.Profile.from_username(L.context, L.context.username)
+            profile = self._load_profile(L, L.context.username)
             saved_posts = profile.get_saved_posts()
             
             total_processed = 0
@@ -1808,7 +1915,7 @@ class DownloaderThread(QThread):
             else:
                 # Regular profile download mode - use existing code
                 try:
-                    profile = instaloader.Profile.from_username(L.context, self.config['target_profile'])
+                    profile = self._load_profile(L, self.config['target_profile'])
                     self.log_signal.emit(
                         f"Starting download for profile: {self.config['target_profile']}", 
                         "INFO"
