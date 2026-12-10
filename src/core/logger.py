@@ -41,42 +41,23 @@ import os
 import atexit
 import sys
 import tempfile
+from logging.handlers import RotatingFileHandler
 from PyQt6.QtCore import pyqtSignal
 
-class GUILogHandler(logging.Handler):
+class FileHandlerWithFlush(RotatingFileHandler):
     """
-    Custom log handler that emits Qt signals when log records are received.
-    Used to display log messages in the GUI.
-    """
-    def __init__(self, signal):
-        """
-        Initialize the handler with a Qt signal.
-        
-        Args:
-            signal: PyQt signal that accepts message text and log level arguments
-        """
-        super().__init__()
-        self.signal = signal
+    File handler that flushes after each record and rotates by size.
 
-    def emit(self, record):
-        """
-        Process a log record and emit it via signal to the GUI.
-        
-        Args:
-            record: Log record object containing message details
-        """
-        msg = self.format(record)
-        self.signal.emit(msg, record.levelname)
+    Ensures logs are written to disk even if application crashes, without
+    growing the log file indefinitely (5 MB x 3 backups by default).
+    """
+    def __init__(self, filename, mode='a', maxBytes=5 * 1024 * 1024, backupCount=3, delay=False, encoding='utf-8'):
+        super().__init__(filename, mode=mode, maxBytes=maxBytes, backupCount=backupCount, delay=delay, encoding=encoding)
 
-class FileHandlerWithFlush(logging.FileHandler):
-    """
-    Enhanced file handler that immediately flushes after writing each log entry.
-    Ensures logs are written to disk even if application crashes.
-    """
     def emit(self, record):
         """
         Write log record to file and flush immediately.
-        
+
         Args:
             record: Log record object containing message details
         """
@@ -244,90 +225,3 @@ def get_logger():
         return setup_logger()
     return _logger_instance
 
-class Logger:
-    """
-    High-level logging interface for download state management.
-    Provides structured logging for download state transitions.
-    """
-    def __init__(self):
-        """Initialize logger with application-wide logger instance"""
-        self.logger = get_logger()
-        self.last_state = None
-
-    def log(self, level, message):
-        """Log a message with the specified level"""
-        log_method = getattr(self.logger, level.lower(), self.logger.info)
-        log_method(message)
-
-    def log_state_change(self, state, details=None):
-        """
-        Log download state changes with consistent formatting.
-        
-        Args:
-            state (str): The new state ('started', 'paused', 'resumed', 'stopped', 'completed')
-            details (str, optional): Additional details about the state change
-        """
-        states = {
-            'started': ('info', 'Download process started'),
-            'paused': ('warning', 'Download process paused - Use Resume button to continue'),
-            'resumed': ('info', 'Download process resumed from pause'),
-            'stopped': ('warning', 'Download process stopped by user'),
-            'completed': ('success', 'Download process completed successfully'),
-            'error': ('error', 'Download process encountered an error'),
-            'rate_limited': ('warning', 'Download paused - Instagram rate limit detected'),
-            'pause_failed': ('error', 'Failed to pause download - Process in invalid state'),
-            'resume_failed': ('error', 'Failed to resume download - Process in invalid state')
-        }
-        
-        # Get level and base message
-        level, message = states.get(state, ('info', f'State changed to: {state}'))
-        
-        # Add transition details if relevant
-        if self.last_state and state in ['paused', 'resumed', 'stopped']:
-            message = f"{message} (from {self.last_state} state)"
-        
-        # Add any additional details
-        if details:
-            message += f" - {details}"
-        
-        # Map 'success' to 'info' since logging doesn't have a success level
-        if level == 'success':
-            level = 'info'
-            
-        self.log(level, message)
-        self.last_state = state
-
-    def log_pause_operation(self, success, current_state):
-        """Log the result of a pause operation attempt"""
-        if success:
-            self.log_state_change('paused', f'Download paused successfully while {current_state}')
-        else:
-            self.log_state_change('pause_failed', f'Cannot pause while in {current_state} state')
-
-    def log_resume_operation(self, success, current_state):
-        """Log the result of a resume operation attempt"""
-        if success:
-            self.log_state_change('resumed', f'Download resumed from {current_state}')
-        else:
-            self.log_state_change('resume_failed', f'Cannot resume while in {current_state} state')
-
-    def log_error(self, error_msg, details=None):
-        """Log an error with optional details"""
-        message = f"Error: {error_msg}"
-        if details:
-            message += f" - {details}"
-        self.log('error', message)
-
-    def log_warning(self, warning_msg, details=None):
-        """Log a warning with optional details"""
-        message = f"Warning: {warning_msg}"
-        if details:
-            message += f" - {details}"
-        self.log('warning', message)
-
-    def log_info(self, info_msg, details=None):
-        """Log an info message with optional details"""
-        message = info_msg
-        if details:
-            message += f" - {details}"
-        self.log('info', message)

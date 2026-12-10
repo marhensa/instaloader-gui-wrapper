@@ -2,9 +2,9 @@
 # Python 3.10+ required
 
 # Core dependencies
-instaloader>=4.16.1
-PyQt6>=6.4.0
-pyqtdarktheme>=2.1.0
+instaloader>=4.16.1,<5
+PyQt6>=6.4.0,<7
+pyqtdarktheme>=2.1.0,<3
 
 # Build dependencies
 pyinstaller

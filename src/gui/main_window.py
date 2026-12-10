@@ -1053,39 +1053,13 @@ class InstaloaderGUIWrapper(QMainWindow):
 
     def _update_saved_user_info(self, session_path):
         """
-        Extract username from session file and update the saved_user_info label.
+        Show the account name from the session file name.
+        Instaloader session files are named session-<username>; do not
+        unpickle the selected file just to display a label.
         """
-        import pickle
-        username = None
-        
-        try:
-            with open(session_path, 'rb') as f:
-                session_data = pickle.load(f)
-            
-            # Handle different session data structures
-            cookies = []
-            if isinstance(session_data, dict):
-                cookies = session_data.values()
-            elif hasattr(session_data, '__iter__'):
-                cookies = session_data
-                
-            # Try to find username from session cookies
-            for cookie in cookies:
-                if hasattr(cookie, 'name') and cookie.name == 'ds_user':
-                    username = cookie.value
-                    break
-        except Exception as e:
-            self.logger.warning(f"Could not extract username from session: {e}")
-        
-        if not username:
-            # Fallback to filename-based extraction
-            basename = os.path.splitext(os.path.basename(session_path))[0]
-            if basename.startswith('session-'):
-                username = basename[8:]
-            else:
-                username = basename
-        
-        self.logged_in_label.setText(f"(logged in as @{username})")
+        basename = os.path.splitext(os.path.basename(session_path))[0]
+        username = basename[8:] if basename.startswith('session-') else basename
+        self.logged_in_label.setText("(logged in as @" + username + ")")
         self.logged_in_label.setStyleSheet("color: #4aff4a;")  # Green for confirmed
 
     def _update_will_login_label(self, text):
@@ -1285,6 +1259,8 @@ class InstaloaderGUIWrapper(QMainWindow):
             self.story_multiplier.setValue(settings.get('story_multiplier', DEFAULT_STORY_MULTIPLIER))
             self.critical_wait.setValue(settings.get('critical_wait', DEFAULT_CRITICAL_WAIT))
             self.long_session_chance.setValue(settings.get('long_session_chance', DEFAULT_LONG_SESSION_CHANCE))
+            self.long_pause_min.setValue(settings.get('long_pause_min', DEFAULT_LONG_PAUSE_MIN))
+            self.long_pause_max.setValue(settings.get('long_pause_max', DEFAULT_LONG_PAUSE_MAX))
             self.request_timeout.setValue(settings.get('request_timeout', DEFAULT_REQUEST_TIMEOUT))
         
         self.log_message(message, "INFO")
@@ -1307,6 +1283,9 @@ class InstaloaderGUIWrapper(QMainWindow):
         """Toggle between Start and Pause states with improved state handling"""
         try:
             if not self.is_downloading:
+                if self.downloader_thread and self.downloader_thread.isRunning():
+                    self.log_message("Previous download is still stopping - please wait a moment.", "WARNING")
+                    return
                 # Start new download
                 config = self.get_config()
                 if not self.validate_config(config):
@@ -1555,6 +1534,11 @@ class InstaloaderGUIWrapper(QMainWindow):
         """
         # Get dimensions
         img_width = pixmap.width()
+        # Fast pre-scale very large images so the smooth scale below is cheap
+        if img_width > 1600 or img_height > 1600:
+            pixmap = pixmap.scaled(1600, 1600, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+            img_width = pixmap.width()
+            img_height = pixmap.height()
         img_height = pixmap.height()
         target_width = target_size.width()
         target_height = target_size.height()
@@ -1802,14 +1786,14 @@ class InstaloaderGUIWrapper(QMainWindow):
         if reel_match:
             return reel_match.group(1)
             
+        highlights_match = re.search(r'instagram\.com/(?:[^/]+/)?stories/highlights/([\w-]+)', url)
+        if highlights_match:
+            return highlights_match.group(1)
+
         stories_match = re.search(r'instagram\.com/stories/([^/]+)/([\w-]+)', url)
         if stories_match:
             # For stories, combine username and story ID
             return f"{stories_match.group(1)}_{stories_match.group(2)}"
-            
-        highlights_match = re.search(r'instagram\.com/(?:[^/]+/)?stories/highlights/([\w-]+)', url)
-        if highlights_match:
-            return highlights_match.group(1)
             
         # Default fallback - return URL as is
         return url
@@ -1828,9 +1812,11 @@ class InstaloaderGUIWrapper(QMainWindow):
         # Cleanup profile check thread if running
         if self.profile_check_thread and self.profile_check_thread.isRunning():
             self.logger.info("Waiting for profile check thread to finish...")
-            self.profile_check_thread.wait()
+            if not self.profile_check_thread.wait(5000):
+                self.log_message("Profile check is still running - please wait a moment, then close again.", "WARNING")
+                event.ignore()
+                return
             self.profile_check_thread = None
-            
         if self.is_downloading:
             reply = QMessageBox.question(
                 self, 'Confirm Exit',
@@ -1852,12 +1838,14 @@ class InstaloaderGUIWrapper(QMainWindow):
                 self.downloader_thread.is_running = False
                 self.downloader_thread.is_stopped = True
             
-            # Call quit and wait with a timeout
+            # Call quit and wait with a timeout. Never terminate(): killing
+            # the thread mid-write can corrupt partially downloaded files.
             self.downloader_thread.quit()
-            if not self.downloader_thread.wait(3000):  # Wait up to 3 seconds
-                self.logger.warning("Download thread did not stop gracefully, terminating...")
-                self.downloader_thread.terminate()  # Force termination as a last resort
-        
+            if not self.downloader_thread.wait(5000):
+                self.logger.warning("Download thread is still stopping...")
+                self.log_message("Download is still stopping - please wait a moment, then close again.", "WARNING")
+                event.ignore()
+                return
         # Save settings before closing
         self.save_settings()
         self.logger.info("Settings saved, application shutting down")
@@ -2036,16 +2024,16 @@ class InstaloaderGUIWrapper(QMainWindow):
             self.profile_name_display.setStyleSheet("color: #FF5252;")  # Red text
             return
             
+        # A previous check may still be running; never block the UI waiting for it
+        if self.profile_check_thread is not None and self.profile_check_thread.isRunning():
+            self.log_message("A profile check is already in progress...", "WARNING")
+            return
+        
         # Show checking indicator
         self.profile_name_display.setText("Checking...")
         self.profile_name_display.setStyleSheet("color: #E0E0E0;")  # Default text color
         self.check_name_button.setEnabled(False)
         QApplication.processEvents()  # Make sure UI updates
-        
-        # Clean up existing thread if any
-        if self.profile_check_thread is not None and self.profile_check_thread.isRunning():
-            self.profile_check_thread.wait()
-            self.profile_check_thread.deleteLater()
         
         # Create new thread
         session_path = self.session_path.text().strip() if self.use_session.isChecked() else None
