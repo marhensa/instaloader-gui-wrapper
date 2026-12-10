@@ -13,7 +13,7 @@ Key Features:
 - Threaded downloads with progress reporting
 - Two-factor authentication support
 - Anti-detection timing system
-- Session management and robust username extraction
+- Session management with post-login token priming and transient-error retries
 - Flexible folder structure for saved posts (Per-owner vs Single folder)
 - Support for various content types:
   * Complete profiles
