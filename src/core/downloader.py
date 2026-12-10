@@ -411,6 +411,22 @@ class DownloaderThread(QThread):
             lambda: instaloader.Profile.from_username(L.context, username),
         )
 
+    def _prime_web_api_tokens(self, L):
+        """Fetch and cache the web API tokens right after authentication.
+
+        Instagram serves a stub start page (without the fb_dtsg token) for a
+        short window after a fresh login. Profile attributes such as
+        mediacount fetch their metadata lazily, so without this warm-up the
+        first such access can fail outside any retry. Priming also validates
+        session-file logins, whose cookies may already have expired.
+        """
+        return self._retry_transient(
+            L,
+            "fetching Instagram session tokens after login",
+            lambda: L.context._web_api_tokens(),
+            attempts=5,
+        )
+
     def _save_session(self, L, username):
         """Save session file after successful login"""
         try:
@@ -1838,6 +1854,23 @@ class DownloaderThread(QThread):
                 
             self.log_signal.emit(message, "INFO")
             
+            # Warm up (and thereby validate) the session tokens before any
+            # lazy profile/post metadata access happens.
+            try:
+                self._prime_web_api_tokens(L)
+            except Exception as e:
+                if not self.is_running:
+                    os.chdir(original_cwd)
+                    return
+                self.log_signal.emit(
+                    f"Login succeeded but the session could not be verified ({e}). "
+                    "If this keeps happening, log in again or wait a minute and retry.",
+                    "ERROR",
+                )
+                os.chdir(original_cwd)
+                self.finished.emit()
+                return
+            
             # Check if we're still running after authentication
             if not self.is_running:
                 os.chdir(original_cwd)
@@ -1944,7 +1977,11 @@ class DownloaderThread(QThread):
                         )
                     
                     # Calculate total items and initialize progress tracking
-                    self.total_items = self.calculate_total_items(profile, L)
+                    self.total_items = self._retry_transient(
+                        L,
+                        "calculating download totals",
+                        lambda: self.calculate_total_items(profile, L),
+                    )
                     self.completed_items = 0
                     
                     # Track successful download parts for final summary
