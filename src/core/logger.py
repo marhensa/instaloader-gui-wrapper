@@ -7,9 +7,9 @@ file output, and console output. It implements a centralized logging system that
 are consistently formatted and properly displayed across all application components.
 
 The module includes specialized log handlers for different output targets:
-- File logging with immediate flushing to ensure logs are saved even on application crash
+- File logging with immediate flushing and size-based rotation (5 MB x 3 backups)
 - Console logging with Unicode character handling to prevent display issues
-- GUI integration for displaying log messages in the application interface
+- Log messages are shown in the GUI log panel via Qt signals emitted by caller code
 
 Features:
 - Thread-safe logging implementation
@@ -19,7 +19,6 @@ Features:
 - Automatic cleanup on application exit
 
 Classes:
-    GUILogHandler: Custom log handler that emits Qt signals for GUI display
     FileHandlerWithFlush: Enhanced file handler with immediate flush after each log entry
     SafeConsoleHandler: Console handler with Unicode character handling
 

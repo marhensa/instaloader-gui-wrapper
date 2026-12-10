@@ -44,8 +44,13 @@ If you find this tool useful, consider supporting development:
 git clone https://github.com/marhensa/instaloader-gui-wrapper.git
 cd instaloader-gui-wrapper
 
+# Create and activate an isolated environment (required on systems that
+# protect the system Python, e.g. Ubuntu's externally-managed environment)
+uv venv .venv && source .venv/bin/activate
+# Windows instead: uv venv .venv && .venv\Scripts\activate
+
 # Install dependencies
-pip install -r requirements.txt
+uv pip install -r requirements.txt   # or: pip install -r requirements.txt
 
 # Run the application
 python run.py
@@ -117,11 +122,12 @@ downloads/
 
 ## Security
 
-- Credentials are never stored in plain text
-- Session files location:
+- Passwords are never stored on disk: only timing settings are written to `user-settings/settings.json`, and the password stays in memory for the login attempt.
+- Session files are credential-equivalent cookies. Keep them private; on Linux/macOS the app restricts them to owner-only permissions (`0600`) after saving:
   - Windows: `%localappdata%\Instaloader\session-username`
   - Linux/Mac: `~/.config/instaloader/session-username`
 - **Delete session files on shared computers!**
+- The log file (`instagram_downloader.log`) is written next to the AppImage/executable (falling back to your OS state directory), rotates at 5 MB with 3 backups, and may contain usernames, profile names, and local paths. Redact it before sharing.
 
 ## Building from Source
 
@@ -179,21 +185,37 @@ pyinstaller --onefile --windowed --name "Instaloader-GUI-Wrapper" \
     --add-data "icon.ico:." --add-data "assets:assets" run.py
 ```
 
+## Tests
+
+Unit tests for helper functions (no network required):
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
 ## Project Structure
 
 ```
 instaloader-gui-wrapper/
 ├── run.py              # Entry point
 ├── requirements.txt    # Dependencies
-├── build.bat           # Build script
-├── build.sh            # Build script
-├── downloads/          # Downloaded content
-├── user-settings/      # User settings
+├── build.bat           # Windows build script
+├── build.sh            # Linux build script
+├── assets/             # Icon and screenshots
+├── icon.ico            # Windows icon
+├── tests/              # Unit tests (unittest, no network)
+├── downloads/          # Downloaded content (created at runtime)
+├── user-settings/      # Saved timing settings (created at runtime)
 └── src/
     ├── gui/            # UI components
-    ├── core/           # Download logic
-    └── config/         # Settings
+    ├── core/           # Download logic and logging
+    └── config/         # Settings and constants
 ```
+
+## Known Issues
+
+- **Stories/highlights with stock PyPI instaloader**: Instagram now refuses instaloader's legacy stories/highlights queries (`400 feedback_required`). Posts, profile pictures, saved posts, and single posts/reels are unaffected. Workaround for personal builds: the `experimental/patched-stories-build` branch provides opt-in patched-build scripts that build with upstream PR #2801 rebased onto instaloader 4.16.1. Remove that workaround once upstream merges and releases the fix.
+- **Login right after sign-in**: Instagram occasionally serves a stub start page without session tokens for a few seconds after a fresh login (`fb_dtsg` token error). The app retries automatically after login; if you see a "session could not be verified" error, wait a minute and retry.
 
 ## ⚠️ Disclaimer
 
