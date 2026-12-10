@@ -49,11 +49,12 @@ import logging
 import os
 import re
 import traceback
-from PyQt6.QtCore import QThread, pyqtSignal, QEventLoop, QTimer, Qt
+from PyQt6.QtCore import QThread, pyqtSignal, QTimer, Qt
 import instaloader
-from .logger import get_logger, GUILogHandler
+from .logger import get_logger
 import glob
 import threading
+import lzma
 
 class DownloaderThread(QThread):
     """
@@ -109,8 +110,7 @@ class DownloaderThread(QThread):
         self.pause_lock.set()  # Initially not paused
         self.two_factor_code = None
         self.code_received = False
-        # Event loop for handling 2FA synchronization with UI
-        self.two_factor_event = QEventLoop()
+        # 2FA synchronization is handled by polling in handle_authentication
         self.logger = get_logger()
         self.total_items = 0
         self.completed_items = 0
@@ -128,25 +128,6 @@ class DownloaderThread(QThread):
         self.CRITICAL_WAIT = config.get('critical_wait', 1800)  # Recovery period after errors
         self.LONG_SESSION_CHANCE = config.get('long_session_chance', 0.25)  # Probability of longer breaks
 
-    def _normalize_date(self, date_value, end_of_day=False):
-        """
-        Convert date to datetime with consistent handling.
-        
-        Args:
-            date_value: String, date, or datetime object
-            end_of_day: If True, use max time; otherwise use min time
-            
-        Returns:
-            datetime: Normalized datetime object
-        """
-        if isinstance(date_value, str):
-            return datetime.strptime(date_value, "%Y-%m-%d")
-        elif hasattr(date_value, 'timetuple') and not hasattr(date_value, 'hour'):
-            # It's a date object, not datetime
-            time_part = datetime.max.time() if end_of_day else datetime.min.time()
-            return datetime.combine(date_value, time_part)
-        return date_value
-        
     def quit(self):
         """
         Clean up resources and terminate the download thread.
@@ -208,42 +189,22 @@ class DownloaderThread(QThread):
                     self.logger.error(f"Session file not found: {session_file}")
                     raise FileNotFoundError("Session file not found!")
                     
-                # Extract username from session file cookies
-                import pickle
-                try:
-                    with open(session_file, 'rb') as f:
-                        session_data = pickle.load(f)
-                    # Try to find username from session cookies
-                    username = None
-                    
-                    # Handle different session data structures
-                    cookies = []
-                    if isinstance(session_data, dict):
-                        cookies = session_data.values()
-                    elif hasattr(session_data, '__iter__'):
-                        cookies = session_data
-
-                    for cookie in cookies:
-                        if hasattr(cookie, 'name') and (cookie.name == 'ds_user' or cookie.name == 'ds_user_id'):
-                            # ds_user contains username, ds_user_id contains user ID
-                            if cookie.name == 'ds_user':
-                                username = cookie.value
-                                break
-                    # Fallback: try to get from session struct
-                    if not username:
-                        # Try filename-based extraction as last resort
-                        username = os.path.splitext(os.path.basename(session_file))[0]
-                        if username.startswith('session-'):
-                            username = username[8:]
-                except Exception as e:
-                    self.logger.warning(f"Could not extract username from session file: {e}")
-                    # Fallback to filename-based extraction
-                    username = os.path.splitext(os.path.basename(session_file))[0]
-                    if username.startswith('session-'):
-                        username = username[8:]
+                # Session files are named session-<username> by convention.
+                # Do not unpickle the file ourselves just to read the name;
+                # after loading, correct it from the ds_user cookie if needed.
+                username = os.path.splitext(os.path.basename(session_file))[0]
+                if username.startswith('session-'):
+                    username = username[8:]
                 
                 self.logger.info(f"Loading session file for user: {username}")
                 L.load_session_from_file(username, session_file)
+                try:
+                    cookie_user = L.context._session.cookies.get_dict().get("ds_user")
+                    if cookie_user:
+                        L.context.username = cookie_user
+                        username = cookie_user
+                except Exception:
+                    pass
                 return True, "Session loaded successfully!"
             else:
                 self.logger.info(f"Logging in with credentials for user: {self.config['username']}")
@@ -377,6 +338,67 @@ class DownloaderThread(QThread):
         if isinstance(cache, dict):
             cache.clear()
 
+    def _interruptible_sleep(self, seconds):
+        """Sleep in short slices so Pause/Stop stay responsive during long waits.
+
+        Returns True when the full duration elapsed, False when stopped.
+        While paused the remaining time is preserved.
+        """
+        remaining = max(0.0, float(seconds))
+        while remaining > 0:
+            if not self.is_running:
+                return False
+            if self.is_paused:
+                self.pause_lock.wait(timeout=0.5)
+                continue
+            step = min(0.5, remaining)
+            time.sleep(step)
+            remaining -= step
+        return self.is_running
+
+    @staticmethod
+    def _is_complete_file(path):
+        """Rough completeness check so truncated downloads are not treated as done."""
+        try:
+            size = os.path.getsize(path)
+            if size == 0:
+                return False
+            ext = os.path.splitext(path)[1].lower()
+            if ext == ".xz":  # splitext() yields .xz for .json.xz files
+                decompressor = lzma.LZMADecompressor()
+                with open(path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        decompressor.decompress(chunk)
+                return decompressor.eof
+            with open(path, "rb") as fh:
+                header = fh.read(12)
+                fh.seek(max(0, size - 12))
+                tail = fh.read(12)
+            if ext in (".jpg", ".jpeg"):
+                return header[:2] == b"\xff\xd8" and tail[-2:] == b"\xff\xd9"
+            if ext == ".png":
+                return header[:8] == b"\x89PNG\r\n\x1a\n" and b"IEND" in tail
+            if ext == ".webp":
+                return header[:4] == b"RIFF" and header[8:12] == b"WEBP" and int.from_bytes(header[4:8], "little") + 8 == size
+            if ext == ".mp4":
+                return len(header) >= 8 and header[4:8] == b"ftyp"
+            return True
+        except Exception:
+            return False
+
+    def _discard_incomplete_files(self, files):
+        """Delete partial files so a re-download does not skip them as existing."""
+        for path in files:
+            if os.path.isfile(path) and not self._is_complete_file(path):
+                try:
+                    os.remove(path)
+                    self.logger.warning(f"Removed incomplete downloaded file: {path}")
+                except OSError as e:
+                    self.logger.warning(f"Could not remove incomplete file {path}: {e}")
+
     def _retry_transient(self, L, description, operation, attempts=3):
         """Run an instaloader operation, retrying temporary Instagram responses."""
         delay = 5
@@ -396,11 +418,8 @@ class DownloaderThread(QThread):
                     "WARNING",
                 )
                 self._clear_web_api_tokens(L)
-                deadline = time.time() + delay
-                while time.time() < deadline:
-                    if not self.is_running:
-                        raise
-                    time.sleep(0.5)
+                if not self._interruptible_sleep(delay):
+                    raise
                 delay *= 2
 
     def _load_profile(self, L, username):
@@ -445,6 +464,11 @@ class DownloaderThread(QThread):
             # Save the session - Fixed method call to match Instaloader's API
             self.logger.info(f"Saving session file to {session_file}")
             L.save_session_to_file(session_file)  # Changed: removed username parameter
+            if os.name != 'nt':
+                try:
+                    os.chmod(session_file, 0o600)
+                except OSError:
+                    pass
             self.log_signal.emit(f"Session saved to {session_file}", "INFO")
             
             # Emit signal with session file path to update UI
@@ -486,9 +510,11 @@ class DownloaderThread(QThread):
             if self.config.get('skip_existing', True):
                 # Profile picture typically uses the profile ID in filename
                 existing_files = glob.glob(os.path.join(profile_pic_dir, f"{profile.userid}_*"))
-                if existing_files:
+                complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                self._discard_incomplete_files(existing_files)
+                if complete_files:
                     # Even if skipping, we should emit the existing file for preview
-                    for file in existing_files:
+                    for file in complete_files:
                         if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
                             self.file_downloaded_signal.emit(file)
                     self.log_signal.emit(f"Skipping existing profile picture", "INFO")
@@ -601,49 +627,25 @@ class DownloaderThread(QThread):
                     "INFO"
                 )
 
-        # Calculate highlights count if enabled
+        # Count highlight/story containers only. Counting every item here
+        # would fetch all items once for the estimate and again to download.
         if self.config['download_highlights']:
             try:
-                highlights = L.get_highlights(profile)
-                highlight_count = 0
-                highlight_items = 0
-                
-                for highlight in highlights:
-                    highlight_count += 1
-                    try:
-                        if self.config.get('ignore_date_range', False):
-                            # Count all items in highlights
-                            items = list(highlight.get_items())
-                            highlight_items += len(items)
-                        else:
-                            # Count items within date range
-                            items = list(highlight.get_items())
-                            filtered_items = [item for item 
-                                              in items if since_date <= item.date <= until_date]
-                            highlight_items += len(filtered_items)
-                    except Exception as e:
-                        self.logger.warning(f"Could not count items in highlight {highlight.title}: {e}")
-                        continue
-                
-                if highlight_items > 0:
-                    total += highlight_items
-                    downloads.append(f"Highlights ({highlight_items} items from {highlight_count} highlights)")
+                highlight_count = len(list(L.get_highlights(profile)))
+                if highlight_count > 0:
+                    total += highlight_count
+                    downloads.append("Highlights (" + str(highlight_count) + " highlights)")
             except Exception as e:
                 self.logger.warning(f"Could not pre-count highlights: {e}")
 
         # Calculate stories count if enabled and not only_highlights
         if self.config['download_stories'] and not self.config.get('only_highlights', False):
             try:
-                stories = L.get_stories([profile.userid])
-                story_items = 0
-                for story in stories:
-                    items = list(story.get_items())
-                    story_items += len(items)
-                if story_items > 0:
-                    # Add story items to total
-                    total += story_items
-                    downloads.append(f"Stories ({story_items})")
-                    self.log_signal.emit(f"Found {story_items} story items to download", "INFO")
+                story_count = len(list(L.get_stories([profile.userid])))
+                if story_count > 0:
+                    total += story_count
+                    downloads.append("Stories (" + str(story_count) + " stories)")
+                    self.log_signal.emit(f"Found {story_count} stories to download", "INFO")
             except Exception as e:
                 self.logger.warning(f"Could not pre-count stories: {e}")
 
@@ -678,6 +680,39 @@ class DownloaderThread(QThread):
             self.progress_signal.emit(current, total, 'overall')
         else:
             self.progress_signal.emit(current, total, 'current')
+
+    def _download_post_with_retry(self, L, post, posts_dir):
+        """Download one post with retry/backoff. Returns True on success."""
+        max_retries = 3
+        retry_count = 0
+        while retry_count < max_retries:
+            if not self.is_running:
+                return False
+            try:
+                L.download_post(post, target=posts_dir)
+                return True
+            except instaloader.exceptions.ConnectionException as e:
+                retry_count += 1
+                if retry_count >= max_retries:
+                    break
+                wait_time = self.BASE_DELAY * (retry_count * 2)
+                self.log_signal.emit(f"Connection error: {e}. Retrying in {wait_time}s (Attempt {retry_count}/{max_retries})", "WARNING")
+                if not self._interruptible_sleep(wait_time):
+                    break
+            except instaloader.exceptions.TooManyRequestsException:
+                retry_count += 1
+                if retry_count >= max_retries:
+                    break
+                self.log_signal.emit("Rate limited by Instagram! Taking a longer break...", "WARNING")
+                if not self._interruptible_sleep(self.CRITICAL_WAIT * 2):
+                    break
+            except Exception as e:
+                # Permanent-looking errors (deleted post, missing metadata, ...)
+                # should not park the download for a whole critical wait.
+                self.log_signal.emit(f"Error downloading post: {e}", "ERROR")
+                self._interruptible_sleep(self.BASE_DELAY * 2)
+                break
+        return False
 
     def download_posts(self, L, profile, target_dir):
         """
@@ -765,8 +800,10 @@ class DownloaderThread(QThread):
                 # Check if post already exists before downloading
                 post_files_pattern = f"{post.date:%Y-%m-%d_%H-%M-%S}_UTC*"
                 existing_files = glob.glob(os.path.join(posts_dir, post_files_pattern))
+                complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                self._discard_incomplete_files(existing_files)
                 
-                if existing_files and self.config.get('skip_existing', True):
+                if complete_files and self.config.get('skip_existing', True):
                     self.log_signal.emit(f"Skipping existing post from {post.date}", "INFO")
                     skipped += 1
                     post_count += 1
@@ -778,42 +815,19 @@ class DownloaderThread(QThread):
                 # Download the post
                 delay = self.BASE_DELAY + random.uniform(0, self.JITTER)
                 self.log_signal.emit(f"Processing post {post_count+1} from {post.date}", "INFO")
-                time.sleep(delay)
+                if not self._interruptible_sleep(delay):
+                    return False, "Download cancelled"
                 
-                # Add retry logic
-                retry_count = 0
-                max_retries = 3
-                success = False
-                
-                while retry_count < max_retries and not success:
-                    try:
-                        L.download_post(post, target=posts_dir)
-                        
-                        # Emit signal for any new files
-                        pattern = f"{post.date:%Y-%m-%d_%H-%M-%S}_UTC*"
-                        for file in glob.glob(os.path.join(posts_dir, pattern)):
-                            if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
-                                self.file_downloaded_signal.emit(file)
-                        
-                        self.log_signal.emit(f"Successfully downloaded post from {post.date}", "INFO")
-                        downloaded += 1
-                        success = True
-                    except instaloader.exceptions.ConnectionException as e:
-                        retry_count += 1
-                        wait_time = self.BASE_DELAY * (retry_count * 2)  # Exponential backoff
-                        self.log_signal.emit(f"Connection error: {e}. Retrying in {wait_time}s (Attempt {retry_count}/{max_retries})", "WARNING")
-                        time.sleep(wait_time)
-                    except instaloader.exceptions.TooManyRequestsException:
-                        self.log_signal.emit("Rate limited by Instagram! Taking a longer break...", "WARNING")
-                        time.sleep(self.CRITICAL_WAIT * 2)  # Double the critical wait time
-                        retry_count += 1
-                    except Exception as e:
-                        self.log_signal.emit(f"Error downloading post: {e}", "ERROR")
-                        time.sleep(self.CRITICAL_WAIT)
-                        retry_count = max_retries  # Skip to next post after one attempt for other errors
-                
-                if retry_count == max_retries and not success:
-                    self.log_signal.emit(f"Failed to download post after {max_retries} attempts, skipping", "ERROR")
+                success = self._download_post_with_retry(L, post, posts_dir)
+                if success:
+                    pattern = "{:%Y-%m-%d_%H-%M-%S}_UTC*".format(post.date)
+                    for file in glob.glob(os.path.join(posts_dir, pattern)):
+                        if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
+                            self.file_downloaded_signal.emit(file)
+                    self.log_signal.emit("Successfully downloaded post from " + str(post.date), "INFO")
+                    downloaded += 1
+                elif self.is_running:
+                    self.log_signal.emit("Failed to download post after retries, skipping", "ERROR")
                 
                 # Add random longer pauses for safety
                 if post_count % 5 == 0 and random.random() < self.LONG_SESSION_CHANCE:
@@ -821,7 +835,7 @@ class DownloaderThread(QThread):
                     pause_max = self.config.get('long_pause_max', 30.0)
                     extra_delay = pause_min + random.uniform(0, max(0, pause_max - pause_min))
                     self.log_signal.emit(f"Long session safety delay: {extra_delay:.1f}s", "INFO")
-                    time.sleep(extra_delay)
+                    self._interruptible_sleep(extra_delay)
                 
                 post_count += 1
                 self.completed_items += 1
@@ -899,8 +913,10 @@ class DownloaderThread(QThread):
                     # Check if post already exists
                     post_files_pattern = f"{post.date:%Y-%m-%d_%H-%M-%S}_UTC*"
                     existing_files = glob.glob(os.path.join(posts_dir, post_files_pattern))
+                    complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                    self._discard_incomplete_files(existing_files)
                     
-                    if existing_files and self.config.get('skip_existing', True):
+                    if complete_files and self.config.get('skip_existing', True):
                         self.log_signal.emit(f"Skipping existing post from {post.date}", "INFO")
                         skipped += 1
                         self.progress_signal.emit(100, 100, 'current')  # Show 100% for skipped
@@ -909,54 +925,23 @@ class DownloaderThread(QThread):
                     # Download the post with existing retry logic
                     delay = self.BASE_DELAY + random.uniform(0, self.JITTER)
                     self.log_signal.emit(f"Processing post {matching_posts} from {post.date}", "INFO")
-                    time.sleep(delay)
+                    if not self._interruptible_sleep(delay):
+                        return False, "Download cancelled"
                     
                     # Reset current progress for new download
                     self.progress_signal.emit(0, 100, 'current')
                     
-                    # Existing retry logic
-                    retry_count = 0
-                    max_retries = 3
-                    success = False
-                    
-                    while retry_count < max_retries and not success and self.is_running:
-                        try:
-                            # Show download in progress
-                            self.progress_signal.emit(25, 100, 'current')
-                            L.download_post(post, target=posts_dir)
-                            
-                            if not self.is_running:
-                                break
-                                
-                            self.progress_signal.emit(75, 100, 'current')
-                            
-                            # Emit signal for any new files
-                            pattern = f"{post.date:%Y-%m-%d_%H-%M-%S}_UTC*"
-                            for file in glob.glob(os.path.join(posts_dir, pattern)):
-                                if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
-                                    self.file_downloaded_signal.emit(file)
-                            
-                            self.progress_signal.emit(100, 100, 'current')
-                            self.log_signal.emit(f"Successfully downloaded post from {post.date}", "INFO")
-                            downloaded += 1
-                            success = True
-                            
-                        except instaloader.exceptions.ConnectionException as e:
-                            retry_count += 1
-                            wait_time = self.BASE_DELAY * (retry_count * 2)  # Exponential backoff
-                            self.log_signal.emit(
-                                f"Connection error: {e}. Retrying in {wait_time}s (Attempt {retry_count}/{max_retries})", 
-                                "WARNING"
-                            )
-                            time.sleep(wait_time)
-                        except instaloader.exceptions.TooManyRequestsException:
-                            self.log_signal.emit("Rate limited by Instagram! Taking a longer break...", "WARNING")
-                            time.sleep(self.CRITICAL_WAIT * 2)  # Double the critical wait time
-                            retry_count += 1
-                        except Exception as e:
-                            self.log_signal.emit(f"Error downloading post: {e}", "ERROR")
-                            time.sleep(self.CRITICAL_WAIT)
-                            retry_count = max_retries  # Skip to next post after one attempt for other errors
+                    success = self._download_post_with_retry(L, post, posts_dir)
+                    if success:
+                        pattern = "{:%Y-%m-%d_%H-%M-%S}_UTC*".format(post.date)
+                        for file in glob.glob(os.path.join(posts_dir, pattern)):
+                            if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
+                                self.file_downloaded_signal.emit(file)
+                        self.progress_signal.emit(100, 100, 'current')
+                        self.log_signal.emit("Successfully downloaded post from " + str(post.date), "INFO")
+                        downloaded += 1
+                    elif self.is_running:
+                        self.log_signal.emit("Failed to download post after retries, skipping", "ERROR")
                     
                     # Add random longer pauses for safety
                     if matching_posts % 5 == 0 and random.random() < self.LONG_SESSION_CHANCE:
@@ -1082,8 +1067,10 @@ class DownloaderThread(QThread):
                             # Check if highlight item already exists
                             item_files_pattern = f"{item.date:%Y-%m-%d_%H-%M-%S}_UTC*"
                             existing_files = glob.glob(os.path.join(highlight_target, item_files_pattern))
+                            complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                            self._discard_incomplete_files(existing_files)
                             
-                            if existing_files and self.config.get('skip_existing', True):
+                            if complete_files and self.config.get('skip_existing', True):
                                 self.log_signal.emit(f"Skipping existing highlight item from {item.date}", "INFO")
                                 processed_count += 1
                                 self.completed_items += 1
@@ -1092,7 +1079,7 @@ class DownloaderThread(QThread):
                                 continue
 
                             story_delay = self.BASE_DELAY * self.STORY_MULTIPLIER + random.uniform(1, 3)
-                            time.sleep(story_delay)
+                            self._interruptible_sleep(story_delay)
                             
                             try:
                                 L.download_storyitem(item, target=highlight_target)
@@ -1139,8 +1126,10 @@ class DownloaderThread(QThread):
                             # Check if highlight item already exists
                             item_files_pattern = f"{item.date:%Y-%m-%d_%H-%M-%S}_UTC*"
                             existing_files = glob.glob(os.path.join(highlight_target, item_files_pattern))
+                            complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                            self._discard_incomplete_files(existing_files)
                             
-                            if existing_files and self.config.get('skip_existing', True):
+                            if complete_files and self.config.get('skip_existing', True):
                                 self.log_signal.emit(f"Skipping existing highlight item from {item.date}", "INFO")
                                 self.completed_items += 1
                                 self.progress_signal.emit(self.completed_items, self.total_items, 'overall')
@@ -1148,7 +1137,7 @@ class DownloaderThread(QThread):
                                 continue
 
                             story_delay = self.BASE_DELAY * self.STORY_MULTIPLIER + random.uniform(1, 3)
-                            time.sleep(story_delay)
+                            self._interruptible_sleep(story_delay)
                             try:
                                 L.download_storyitem(item, target=highlight_target)
                                 
@@ -1208,8 +1197,10 @@ class DownloaderThread(QThread):
                         # Check if story item already exists
                         item_files_pattern = f"{item.date:%Y-%m-%d_%H-%M-%S}_UTC*"
                         existing_files = glob.glob(os.path.join(stories_dir, item_files_pattern))
+                        complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                        self._discard_incomplete_files(existing_files)
                         
-                        if existing_files and self.config.get('skip_existing', True):
+                        if complete_files and self.config.get('skip_existing', True):
                             self.log_signal.emit(f"Skipping existing story item from {item.date}", "INFO")
                             self.completed_items += 1
                             total_processed += 1
@@ -1311,111 +1302,49 @@ class DownloaderThread(QThread):
         
         return os.path.normpath(path)
 
+    def _download_single_post_like(self, L, post_id, target_dir, kind):
+        """Shared implementation for single post/reel downloads."""
+        try:
+            self.log_signal.emit("Fetching " + kind + " with ID: " + str(post_id), "INFO")
+            post = instaloader.Post.from_shortcode(L.context, post_id)
+            profile_name = post.owner_username
+            self.log_signal.emit(kind.capitalize() + " belongs to user: " + str(profile_name), "INFO")
+            proper_target_dir = os.path.join(target_dir, profile_name)
+            os.makedirs(proper_target_dir, exist_ok=True)
+            posts_dir = os.path.join(proper_target_dir, "posts")
+            os.makedirs(posts_dir, exist_ok=True)
+            L.dirname_pattern = posts_dir
+            post_files_pattern = "{:%Y-%m-%d_%H-%M-%S}_UTC*".format(post.date)
+            existing_files = glob.glob(os.path.join(posts_dir, post_files_pattern))
+            complete_files = [f for f in existing_files if self._is_complete_file(f)]
+            self._discard_incomplete_files(existing_files)
+            if complete_files and self.config.get('skip_existing', True):
+                self.log_signal.emit("Skipping existing " + kind + " from " + str(post.date), "INFO")
+                return True, kind.capitalize() + " already exists"
+            self.log_signal.emit("Downloading " + kind + " from " + str(post.date), "INFO")
+            L.download_post(post, target=posts_dir)
+            pattern = "{:%Y-%m-%d_%H-%M-%S}_UTC*".format(post.date)
+            for file in glob.glob(os.path.join(posts_dir, pattern)):
+                if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
+                    self.file_downloaded_signal.emit(file)
+            self.log_signal.emit("Successfully downloaded " + kind + " from " + str(post.date), "INFO")
+            return True, kind.capitalize() + " downloaded successfully"
+        except instaloader.exceptions.InstaloaderException as e:
+            self.log_signal.emit("Error fetching " + kind + ": " + str(e), "ERROR")
+            return False, "Error: " + str(e)
+        except Exception as e:
+            self.logger.error(f"Error in download_single_{kind}: {str(e)}")
+            self.logger.error(traceback.format_exc())
+            self.log_signal.emit("Error: " + str(e), "ERROR")
+            return False, "Error: " + str(e)
+
     def download_single_post(self, L, post_id, target_dir):
         """Download a single post by its shortcode/ID"""
-        try:
-            # Get the post object using the post ID
-            self.log_signal.emit(f"Fetching post with ID: {post_id}", "INFO")
-            post = instaloader.Post.from_shortcode(L.context, post_id)
-            
-            # Get profile name for better organization
-            profile_name = post.owner_username
-            self.log_signal.emit(f"Post belongs to user: {profile_name}", "INFO")
-            
-            # Use the proper directory structure based on profile name
-            proper_target_dir = os.path.join(target_dir, profile_name)  # Removed "downloads" from path
-            os.makedirs(proper_target_dir, exist_ok=True)
-            
-            # Create posts directory under the profile name
-            posts_dir = os.path.join(proper_target_dir, "posts")
-            os.makedirs(posts_dir, exist_ok=True)
-            
-            # Set the download path for this operation
-            L.dirname_pattern = posts_dir
-            
-            # Check if post already exists before downloading
-            post_files_pattern = f"{post.date:%Y-%m-%d_%H-%M-%S}_UTC*"
-            existing_files = glob.glob(os.path.join(posts_dir, post_files_pattern))
-            
-            if existing_files and self.config.get('skip_existing', True):
-                self.log_signal.emit(f"Skipping existing post from {post.date}", "INFO")
-                return True, "Post already exists"
-            
-            # Download the post
-            self.log_signal.emit(f"Downloading post from {post.date}", "INFO")
-            L.download_post(post, target=posts_dir)
-            
-            # Emit signal for any new files
-            pattern = f"{post.date:%Y-%m-%d_%H-%M-%S}_UTC*"
-            for file in glob.glob(os.path.join(posts_dir, pattern)):
-                if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
-                    self.file_downloaded_signal.emit(file)
-            
-            self.log_signal.emit(f"Successfully downloaded post from {post.date}", "INFO")
-            return True, "Post downloaded successfully"
-            
-        except instaloader.exceptions.InstaloaderException as e:
-            self.log_signal.emit(f"Error fetching post: {e}", "ERROR")
-            return False, f"Error: {str(e)}"
-            
-        except Exception as e:
-            self.logger.error(f"Error in download_single_post: {str(e)}")
-            self.logger.error(traceback.format_exc())
-            self.log_signal.emit(f"Error: {str(e)}", "ERROR")
-            return False, f"Error: {str(e)}"
+        return self._download_single_post_like(L, post_id, target_dir, "post")
 
     def download_single_reel(self, L, post_id, target_dir):
-        """Download a single reel (treated same as post since reels and posts are interconnected)"""
-        try:
-            # Reels are technically posts with a different URL format
-            self.log_signal.emit(f"Fetching reel with ID: {post_id}", "INFO")
-            reel = instaloader.Post.from_shortcode(L.context, post_id)
-            
-            # Get profile name for better organization
-            profile_name = reel.owner_username
-            self.log_signal.emit(f"Reel belongs to user: {profile_name}", "INFO")
-            
-            # Use the proper directory structure based on profile name
-            proper_target_dir = os.path.join(target_dir, profile_name)  # Removed "downloads" from path
-            os.makedirs(proper_target_dir, exist_ok=True)
-            
-            # Store reels in the posts directory since they're interconnected with regular posts
-            posts_dir = os.path.join(proper_target_dir, "posts")
-            os.makedirs(posts_dir, exist_ok=True)
-            
-            # Set the download path for this operation
-            L.dirname_pattern = posts_dir
-            
-            # Check if reel already exists
-            reel_files_pattern = f"{reel.date:%Y-%m-%d_%H-%M-%S}_UTC*"
-            existing_files = glob.glob(os.path.join(posts_dir, reel_files_pattern))
-            
-            if existing_files and self.config.get('skip_existing', True):
-                self.log_signal.emit(f"Skipping existing reel from {reel.date}", "INFO")
-                return True, "Reel already exists"
-            
-            # Download the reel
-            self.log_signal.emit(f"Downloading reel from {reel.date}", "INFO")
-            L.download_post(reel, target=posts_dir)
-            
-            # Emit signal for any new files
-            pattern = f"{reel.date:%Y-%m-%d_%H-%M-%S}_UTC*"
-            for file in glob.glob(os.path.join(posts_dir, pattern)):
-                if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
-                    self.file_downloaded_signal.emit(file)
-            
-            self.log_signal.emit(f"Successfully downloaded reel from {reel.date}", "INFO")
-            return True, "Reel downloaded successfully"
-            
-        except instaloader.exceptions.InstaloaderException as e:
-            self.log_signal.emit(f"Error fetching reel: {e}", "ERROR")
-            return False, f"Error: {str(e)}"
-            
-        except Exception as e:
-            self.logger.error(f"Error in download_single_reel: {str(e)}")
-            self.logger.error(traceback.format_exc())
-            self.log_signal.emit(f"Error: {str(e)}", "ERROR")
-            return False, f"Error: {str(e)}"
+        """Download a single reel (same underlying type as a post)"""
+        return self._download_single_post_like(L, post_id, target_dir, "reel")
 
     def download_single_story(self, L, identifier, target_dir):
         """Download a single story by username_storyid"""
@@ -1589,7 +1518,7 @@ class DownloaderThread(QThread):
                                 if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.mp4')):
                                     self.file_downloaded_signal.emit(file)
                                     
-                            time.sleep(self.BASE_DELAY + random.uniform(0, self.JITTER))
+                            self._interruptible_sleep(self.BASE_DELAY + random.uniform(0, self.JITTER))
                         except Exception as e:
                             self.log_signal.emit(f"Error downloading item {idx+1}: {str(e)}", "WARNING")
                             continue
@@ -1699,8 +1628,10 @@ class DownloaderThread(QThread):
                 # Check file existence
                 post_files_pattern = f"{check_pattern_prefix}*"
                 existing_files = glob.glob(os.path.join(target_dir, post_files_pattern))
+                complete_files = [f for f in existing_files if self._is_complete_file(f)]
+                self._discard_incomplete_files(existing_files)
                 
-                if existing_files and self.config.get('skip_existing', True):
+                if complete_files and self.config.get('skip_existing', True):
                     self.log_signal.emit(f"Skipping existing saved post from @{owner_username} ({post.date})", "INFO")
                     skipped += 1
                     self.completed_items += 1
@@ -2165,6 +2096,12 @@ class ProfileCheckThread(QThread):
             if self.session_path and os.path.exists(self.session_path):
                 try:
                     L.load_session_from_file(self.username, self.session_path)
+                    try:
+                        cookie_user = L.context._session.cookies.get_dict().get("ds_user")
+                        if cookie_user:
+                            L.context.username = cookie_user
+                    except Exception:
+                        pass
                     self.logger.info(f"Using session for profile check: {self.session_path}")
                 except Exception as e:
                     self.logger.warning(f"Could not load session for profile check: {e}")

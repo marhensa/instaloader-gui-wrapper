@@ -87,9 +87,11 @@ def main():
         logger.info(f"Application icon set from: {icon_path}")
     
     # Apply dark theme to all widgets using qdarktheme
-    qdarktheme.setup_theme()
-    logger.info("Applied dark theme to application")
-    
+    try:
+        qdarktheme.setup_theme()
+        logger.info("Applied dark theme to application")
+    except Exception as e:
+        logger.warning(f"Could not apply dark theme, using default Qt style: {e}")
     # Create main window
     window = InstaloaderGUIWrapper()
     window.showMaximized()
